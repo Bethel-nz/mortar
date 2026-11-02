@@ -5,9 +5,10 @@
  * reported: deliberate removal is a gated workspace operation (delete_file,
  * move_file), and a shell in the VM must not get around that.
  */
-import { Sandbox } from "@vercel/sandbox";
+import { type Command, Sandbox } from "@vercel/sandbox";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { MongoFs } from "@vyr-e/mongo-vfs";
 
 // The VM's own cwd and $HOME is /vercel, full of dotfiles (.npmrc, .cache) that
@@ -31,6 +32,11 @@ const MAX_OUTPUT_CHARS = 20_000;
 // Reads to Mongo and the VM API are round-trips; a formatter or codemod can
 // touch dozens of files per run, so they go over the wire concurrently.
 const READ_CONCURRENCY = 8;
+// A server that crashes on startup should come back with its error, not a
+// dead URL, so serve watches it this long before reporting it as up.
+const SERVE_GRACE_MS = 5_000;
+// Vercel Sandbox routes at most 15 ports per VM.
+const MAX_PORTS = 15;
 
 const syncLimitFor = (path: string): number =>
   LOCKFILES.has(posix.basename(path)) ? MAX_LOCKFILE_BYTES : MAX_SYNC_BYTES;
@@ -77,10 +83,31 @@ export interface RunResult {
   discarded?: string;
 }
 
+export interface ServeResult {
+  /** Public URL routed to the port, e.g. https://xxxx.vercel.run. */
+  url: string;
+  /** False when the server exited within the startup grace period. */
+  running: boolean;
+  /** Set when the server exited during startup, with its output. */
+  exitCode?: number;
+  stdout?: string;
+  stderr?: string;
+  /** Over the per-file sync limit, so not mirrored into the VM. */
+  oversized: string[];
+}
+
 export class SandboxRunner {
   private sandbox: Promise<Sandbox> | undefined;
   /** sha1 per VFS path, keyed by the revision it was computed at. */
   private shas = new Map<string, { rev: number; sha: string }>();
+  /** Long-running servers started by serve, one per port. */
+  private servers = new Map<number, Command>();
+  /**
+   * Route changes run one at a time. update() takes the full port list, so two
+   * changes built from the same snapshot of routes could undo each other and
+   * reopen a port that was just closed.
+   */
+  private routeChanges: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly opts: SandboxRunnerOptions) {}
 
@@ -89,12 +116,10 @@ export class SandboxRunner {
     const before = await this.list(sandbox);
     const { expected, oversized } = await this.push(sandbox, before);
 
-    // A workspace-relative cwd, resolved so "../../etc" cannot climb out of ROOT.
-    const cwd = options.cwd ? posix.join(ROOT, posix.normalize(`/${options.cwd}`)) : ROOT;
     const result = await sandbox.runCommand({
       cmd: "bash",
       args: ["-lc", command],
-      cwd,
+      cwd: vmCwd(options.cwd),
       timeoutMs: options.timeoutMs ?? 5 * 60_000,
       signal: options.signal,
     });
@@ -110,11 +135,105 @@ export class SandboxRunner {
     };
   }
 
+  /**
+   * Start a long-running server (a dev server, a preview) in the VM and route
+   * a public URL to its port. The workspace is pushed first; nothing is pulled
+   * back, since a server never finishes. A server already on that port is
+   * stopped first, so calling serve again restarts it. Later runs push
+   * workspace edits into the VM, so a server with hot reload picks them up.
+   */
+  async serve(command: string, options: { port: number; cwd?: string; signal?: AbortSignal }): Promise<ServeResult> {
+    const sandbox = await this.connect();
+    const { oversized } = await this.push(sandbox, await this.list(sandbox));
+
+    // A failed kill throws and leaves the old server tracked, so stop_server can still reach it.
+    const previous = this.servers.get(options.port);
+    if (previous) {
+      await previous.kill();
+      this.servers.delete(options.port);
+    }
+
+    const url = await this.route(sandbox, options.port, true);
+    let server: Command;
+    try {
+      server = await sandbox.runCommand({
+        cmd: "bash",
+        args: ["-lc", command],
+        cwd: vmCwd(options.cwd),
+        detached: true,
+        signal: options.signal,
+      });
+    } catch (error) {
+      await this.route(sandbox, options.port, false).catch(() => {});
+      throw error;
+    }
+    this.servers.set(options.port, server);
+    // Whenever the server exits, now or hours later, its public route closes with it.
+    void server.wait().catch(() => undefined).then(async () => {
+      if (this.servers.get(options.port) !== server) return; // replaced or stopped already
+      this.servers.delete(options.port);
+      await this.route(sandbox, options.port, false).catch(() => {});
+    });
+
+    const exited = await Promise.race([
+      server.wait().catch(() => undefined),
+      sleep(SERVE_GRACE_MS, undefined, { signal: options.signal }).catch(() => undefined),
+    ]);
+    if (options.signal?.aborted) {
+      // Ctrl-C during startup cancels the serve, so the server must not stay up and public.
+      this.servers.delete(options.port);
+      await server.kill().catch(() => {});
+      await this.route(sandbox, options.port, false);
+      throw new Error("serve cancelled; the server was stopped");
+    }
+    if (!exited) return { url, running: true, oversized };
+
+    this.servers.delete(options.port);
+    await this.route(sandbox, options.port, false);
+    const [stdout, stderr] = await Promise.all([exited.stdout(), exited.stderr()]);
+    return { url, running: false, exitCode: exited.exitCode, stdout: clip(stdout), stderr: clip(stderr), oversized };
+  }
+
+  /** Stop the server serve started on this port and close its public route. The VM keeps running. */
+  async stop(port: number): Promise<{ stopped: boolean; port: number; reason?: string }> {
+    const sandbox = await this.connect();
+    const server = this.servers.get(port);
+    try {
+      if (server) {
+        await server.kill();
+        this.servers.delete(port);
+      }
+    } finally {
+      // Closed even when the kill fails or no server is tracked, so a later
+      // process listening on this port is never public by accident.
+      await this.route(sandbox, port, false);
+    }
+    return server ? { stopped: true, port } : { stopped: false, port, reason: `no server started by serve is running on port ${port}; its public route is closed` };
+  }
+
+  /** Ports with a server started by serve still tracked as running. */
+  serving(): number[] {
+    return [...this.servers.keys()];
+  }
+
+  /**
+   * Open or close one port's public route and return its URL when opened. Each
+   * change reads the routes only after the previous change has landed.
+   */
+  private route(sandbox: Sandbox, port: number, open: true): Promise<string>;
+  private route(sandbox: Sandbox, port: number, open: false): Promise<void>;
+  private route(sandbox: Sandbox, port: number, open: boolean): Promise<string | void> {
+    const change = this.routeChanges.then((): Promise<string | void> => (open ? expose(sandbox, port) : unexpose(sandbox, port)));
+    this.routeChanges = change.catch(() => {});
+    return change;
+  }
+
   /** Stop the VM. Its filesystem, installed dependencies included, is saved for next time. */
   async close(): Promise<void> {
     if (!this.sandbox) return;
     const sandbox = await this.sandbox.catch(() => undefined);
     this.sandbox = undefined;
+    this.servers.clear();
     await sandbox?.stop().catch(() => {});
   }
 
@@ -125,6 +244,9 @@ export class SandboxRunner {
       ...credentials(),
     }).then(async (sandbox) => {
       await sandbox.runCommand("mkdir", ["-p", ROOT]);
+      // Routes outlive the session that made them. A fresh session runs no
+      // servers, so leftover public ports are closed before anything can bind them.
+      if (sandbox.routes?.length) await sandbox.update({ ports: [] });
       return sandbox;
     }).catch((error) => {
       this.sandbox = undefined; // let the next run retry
@@ -249,6 +371,30 @@ export class SandboxRunner {
     this.shas.set(path, { rev, sha });
     return { sha, content };
   }
+}
+
+/** A workspace-relative cwd, resolved so "../../etc" cannot climb out of ROOT. */
+function vmCwd(cwd?: string): string {
+  return cwd ? posix.join(ROOT, posix.normalize(`/${cwd}`)) : ROOT;
+}
+
+/**
+ * The public URL for a port, routing it first if needed. update() takes the
+ * full port list, so the ports already routed are kept alongside the new one.
+ */
+async function expose(sandbox: Sandbox, port: number): Promise<string> {
+  const routed = sandbox.routes.map((route) => route.port);
+  if (!routed.includes(port)) {
+    if (routed.length >= MAX_PORTS) throw new Error(`sandbox: already serving ${MAX_PORTS} ports, the most a VM can route`);
+    await sandbox.update({ ports: [...routed, port] });
+  }
+  return sandbox.domain(port);
+}
+
+/** Drop one port's public route, keeping the rest. */
+async function unexpose(sandbox: Sandbox, port: number): Promise<void> {
+  const routed = sandbox.routes.map((route) => route.port);
+  if (routed.includes(port)) await sandbox.update({ ports: routed.filter((p) => p !== port) });
 }
 
 function skipped(path: string): boolean {

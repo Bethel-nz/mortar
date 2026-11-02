@@ -161,7 +161,46 @@ export function createTools({ fs, bash, sandbox, gate }: ToolDeps) {
     }),
   );
 
-  return { ls, read_file, write_file, search_replace, apply_patch, bash: bashTool, delete_file, move_file, run };
+  const serve = gate.wrap(
+    "sandbox.serve",
+    tool({
+      description:
+        "Start a long-running server (a dev server or preview) in the same VM as run and get a public URL to open in a browser. " +
+        "Use this instead of run for anything that never exits: run waits for its command to finish. " +
+        "The server must listen on 0.0.0.0, not localhost, or the URL cannot reach it " +
+        "(e.g. `npx vite --host 0.0.0.0 --port 3000`, `next dev -H 0.0.0.0 -p 3000`). " +
+        "Install dependencies with run first. Calling serve again on the same port restarts the server. " +
+        "Later runs push workspace edits into the VM, so a server with hot reload picks them up. " +
+        "If running comes back false, the server exited on startup; its output says why.",
+      inputSchema: z.object({
+        command: z.string().describe("Command that starts the server, run with bash -lc"),
+        port: z.number().int().min(1024).max(65535).describe("Port the server listens on, e.g. 3000"),
+        cwd: z.string().optional().describe("Workspace directory to run in, e.g. /app (default /)"),
+      }),
+      async execute({ command, port, cwd }, { abortSignal }) {
+        assertUnprotected("sandbox.serve", command);
+        return sandbox.serve(command, { port, cwd, signal: abortSignal });
+      },
+    }),
+  );
+
+  const stop_server = gate.wrap(
+    "sandbox.stop",
+    tool({
+      description:
+        "Stop a server that serve started, by its port. Its public URL stops answering. " +
+        "Workspace files and the VM are untouched; serve on the same port starts it again.",
+      inputSchema: z.object({
+        port: z.number().int().min(1024).max(65535).describe("Port the server was started on"),
+      }),
+      async execute({ port }) {
+        const result = await sandbox.stop(port);
+        return result.stopped ? result : { ...result, serving: sandbox.serving() };
+      },
+    }),
+  );
+
+  return { ls, read_file, write_file, search_replace, apply_patch, bash: bashTool, delete_file, move_file, run, serve, stop_server };
 }
 
 const READ_LINES = 300;

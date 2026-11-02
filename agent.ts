@@ -88,6 +88,7 @@ const system = [
   `Prefer search_replace over write_file for edits — it sends only the changed bytes.`,
   `bash is a simulated shell over the VFS: good for ls, cat, grep, but it cannot run programs. Use run to execute code, install packages, or run tests in a real Linux VM; its file changes land back in the workspace.`,
   `Inside run, the workspace root is the working directory, not /. Use relative paths there: python3 hello/main.py, not python3 /hello/main.py.`,
+  `To show a running app (a web app, an API), start it with serve, not run: run waits for its command to exit, while serve keeps the server up and returns a public URL. Bind the server to 0.0.0.0. Give the user the URL. Stop it with stop_server when the user asks or the server is no longer needed.`,
   `rm and mv inside run only touch the VM copy: the next run restores whatever the workspace still holds. To delete or rename workspace files for real, call delete_file or move_file — they go straight to the workspace and ask the human for approval.`,
   `The user can tag files as @path. Tagged files arrive inline in <tagged-files> blocks, current as of that message, so don't re-read them unless they may have changed.`,
   "",

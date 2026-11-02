@@ -28,7 +28,11 @@ cp .env.example .env    # set META_API_KEY
 bun agent.ts            # optional first arg: model id
 ```
 
-The `run` tool needs Vercel credentials: `bunx vercel link && bunx vercel env pull` (the token
+`serve` starts a long-running server (a dev server, a preview) in the same VM and returns a public
+`https://….vercel.run` URL for its port, so you can open what the agent built in a browser. The
+server has to listen on `0.0.0.0`. `stop_server` stops it by port, with no approval needed.
+
+The `run` and `serve` tools need Vercel credentials: `bunx vercel link && bunx vercel env pull` (the token
 lasts about 12 hours). `.env.example` lists the access-token alternative.
 
 In the prompt, `@path` attaches a file or directory listing to your message, and `@` alone opens a
@@ -37,7 +41,7 @@ picker. `!command` runs a command in the workspace shell yourself, with no model
 
 ## Policy
 
-`latch.yaml` lets the agent read and edit freely, asks before every `bash` and `run` call, denies
+`latch.yaml` lets the agent read and edit freely, asks before every `bash`, `run`, and `serve` call, denies
 deletes, and blocks `/.vault/**` and `.env` files on every tool. The same path list is enforced
 inside MongoFs, and only files the policy allows are copied into or out of the VM. Deletes in the
 VM never reach MongoDB.

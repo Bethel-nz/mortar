@@ -4,6 +4,8 @@ const { policy } = loadPolicy(new URL("./latch.yaml", import.meta.url).pathname)
 
 const toolForAction: Record<string, string> = {
   "sandbox.exec": "run",
+  "sandbox.serve": "serve",
+  "sandbox.stop": "stop_server",
   "bash.exec": "bash",
   "fs.rm": "delete_file",
   "fs.mv": "move_file",

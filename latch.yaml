@@ -16,6 +16,14 @@ allow:
   sandbox.exec:
     approval: required
 
+  # Starts a long-running server in the same VM and routes a public URL to
+  # its port, so anyone with the link can reach what it serves.
+  sandbox.serve:
+    approval: required
+
+  # Stopping a server only takes something offline; it needs no approval.
+  sandbox.stop: true
+
   # Deleting or renaming workspace paths is deliberate surgery on the project,
   # never a side effect of a run (a VM rm is undone on the next push). Both
   # wait for a human like bash and run do.

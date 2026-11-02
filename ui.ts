@@ -135,7 +135,10 @@ export function describeCall(tool: string, input: ToolInput): string {
 }
 
 function describeCwd(input: ToolInput): string {
-  return input.cwd && input.cwd !== "/" ? c.dim(` in ${printable(String(input.cwd))}`) : "";
+  const cwd = input.cwd && input.cwd !== "/" ? c.dim(` in ${printable(String(input.cwd))}`) : "";
+  // serve publishes this port at a public URL, so the approval names it.
+  const port = typeof input.port === "number" ? c.dim(` on port ${input.port}`) : "";
+  return cwd + port;
 }
 
 export function toolResult(tool: string, input: ToolInput, output: unknown): void {
