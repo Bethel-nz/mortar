@@ -7,7 +7,7 @@
  */
 import { afterAll, expect, mock, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createGate, loadPolicy } from "@vyr-e/latch";
@@ -15,6 +15,9 @@ import { MongoFs } from "@vyr-e/mongo-vfs";
 
 const dir = await mkdtemp(join(tmpdir(), "mortar-sandbox-"));
 const local = (path: string) => path.replace(/^\/vercel\/workspace/, dir);
+// Output names the temp dir by its real path (/private/var on macOS); show it as the VM path.
+const realDir = await realpath(dir);
+const vmPaths = (text: string) => text.replaceAll(realDir, "/vercel/workspace");
 
 const fake = {
   async runCommand(cmdOrParams: string | { cmd: string; args?: string[]; cwd?: string }, positional?: string[]) {
@@ -29,7 +32,7 @@ const fake = {
       new Response(proc.stderr).text(),
       proc.exited,
     ]);
-    return { exitCode, stdout: async () => stdout, stderr: async () => stderr };
+    return { exitCode, stdout: async () => vmPaths(stdout), stderr: async () => vmPaths(stderr) };
   },
   async writeFiles(files: { path: string; content: Uint8Array }[]) {
     for (const file of files) {
