@@ -169,6 +169,8 @@ export function createTools({ fs, bash, sandbox, gate }: ToolDeps) {
         "Use this instead of run for anything that never exits: run waits for its command to finish. " +
         "The server must listen on 0.0.0.0, not localhost, or the URL cannot reach it " +
         "(e.g. `npx vite --host 0.0.0.0 --port 3000`, `next dev -H 0.0.0.0 -p 3000`). " +
+        "The URL's host is a *.vercel.run subdomain, which dev servers with host checks block: for Vite, set " +
+        "`server.allowedHosts: ['.vercel.run']` in vite.config before serving (webpack-dev-server: `allowedHosts`). " +
         "Install dependencies with run first. Calling serve again on the same port restarts the server. " +
         "Later runs push workspace edits into the VM, so a server with hot reload picks them up. " +
         "If running comes back false, the server exited on startup; its output says why.",
