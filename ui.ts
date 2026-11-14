@@ -36,8 +36,8 @@ export function printable(text: string): string {
 
 export const PROMPT = `${c.magenta("›")} `;
 
-export function banner(): void {
-  out(`\n${c.bold(c.magenta("mortar"))}\n`);
+export function banner(workspace: string, agent?: string): void {
+  out(`\n${c.bold(c.magenta("mortar"))}${c.dim(`  workspace ${workspace}${agent ? ` · agent ${agent}` : ""}`)}\n`);
   out(`${c.dim("ctrl-c to exit")}\n\n`);
 }
 
@@ -173,6 +173,8 @@ export function tagResults(tags: TagResult[]): void {
   for (const tag of tags) {
     if (tag.kind === "missing") {
       out(`  ${c.dim(`? @${tag.tag} is not in the workspace`)}\n`);
+    } else if (tag.kind === "import-failed") {
+      out(`  ${c.yellow("⊘")} ${c.bold(`@${tag.tag}`)}  ${c.yellow(tag.reason)}\n`);
     } else if (tag.kind === "denied") {
       out(`  ${c.yellow("⊘")} ${c.bold(tag.path)}  ${c.yellow("blocked by latch")}\n`);
     } else {
@@ -180,7 +182,8 @@ export function tagResults(tags: TagResult[]): void {
         tag.kind === "dir" ? `${tag.entries} entries`
         : tag.kind === "binary" ? `binary, ${tag.bytes} bytes`
         : `${tag.lines} lines${tag.truncated ? ", truncated" : ""}`;
-      out(`  ${c.magenta("@")} ${c.bold(tag.path)}${c.dim(`  · ${meta}`)}\n`);
+      const from = "from" in tag && tag.from ? c.dim(`  ← ${tag.from}`) : "";
+      out(`  ${c.magenta("@")} ${c.bold(tag.path)}${c.dim(`  · ${meta}`)}${from}\n`);
     }
   }
 }

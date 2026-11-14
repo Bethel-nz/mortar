@@ -13,7 +13,12 @@ import * as ui from "./ui.ts";
 
 const DEFAULT_MODEL = "muse-spark-1.3-contributor";
 const MONGO_URI = "mongodb://127.0.0.1:27017";
-const WORKSPACE = "mortar";
+// Several agents can share one workspace: run each with the same
+// MORTAR_WORKSPACE and its own MORTAR_AGENT. MongoFs change streams keep every
+// agent's view of the files current; each agent gets its own VM, so their
+// runs and servers never collide.
+const WORKSPACE = process.env.MORTAR_WORKSPACE ?? "mortar";
+const AGENT = process.env.MORTAR_AGENT;
 const MAX_STEPS = 40;
 
 const apiKey = process.env.META_API_KEY;
@@ -73,9 +78,14 @@ const { gate, canRead, canWrite } = createPermissions(onApproval);
 
 const fs = await MongoFs.open(MONGO_URI, { db: "vfs", workspace: WORKSPACE, deny: fsDeny });
 const bash = new Bash({ fs, cwd: "/", defenseInDepth: mongoBashDefense });
-const sandbox = new SandboxRunner({ fs, name: `mortar-${WORKSPACE}`, canPush: canRead, canPull: canWrite });
+const sandbox = new SandboxRunner({
+  fs,
+  name: AGENT ? `mortar-${WORKSPACE}-${AGENT}` : `mortar-${WORKSPACE}`,
+  canPush: canRead,
+  canPull: canWrite,
+});
 const tools = createTools({ fs, bash, sandbox, gate });
-const tagSource = { fs, canRead };
+const tagSource = { fs, canRead, canWrite };
 
 const model = createOpenAI({ baseURL: "https://api.meta.ai/v1", apiKey }).responses(
   process.argv[2] ?? process.env.MORTAR_MODEL ?? DEFAULT_MODEL,
@@ -90,7 +100,10 @@ const system = [
   `Inside run, the workspace root is the working directory, not /. Use relative paths there: python3 hello/main.py, not python3 /hello/main.py.`,
   `To show a running app (a web app, an API), start it with serve, not run: run waits for its command to exit, while serve keeps the server up and returns a public URL. Bind the server to 0.0.0.0. Give the user the URL. Stop it with stop_server when the user asks or the server is no longer needed.`,
   `rm and mv inside run only touch the VM copy: the next run restores whatever the workspace still holds. To delete or rename workspace files for real, call delete_file or move_file — they go straight to the workspace and ask the human for approval.`,
-  `The user can tag files as @path. Tagged files arrive inline in <tagged-files> blocks, current as of that message, so don't re-read them unless they may have changed.`,
+  `The user can tag files as @path. Tagged files arrive inline in <tagged-files> blocks, current as of that message, so don't re-read them unless they may have changed. Files the user attaches from their own machine land in /attachments/.`,
+  ...(AGENT
+    ? [`You are agent "${AGENT}". Other agents work in this same workspace at the same time and their edits appear live. Re-read a file right before editing it, and keep to the part of the task you were given.`]
+    : []),
   "",
   permissionsPrompt,
 ].join("\n");
@@ -117,7 +130,7 @@ rl.on("SIGINT", () => {
   else void shutdown();
 });
 
-ui.banner();
+ui.banner(WORKSPACE, AGENT);
 
 for (;;) {
   let input: string;
