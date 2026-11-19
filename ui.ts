@@ -41,21 +41,37 @@ export function banner(workspace: string, agent?: string): void {
   out(`${c.dim("ctrl-c to exit")}\n\n`);
 }
 
-/** Braille spinner on its own line. Waits 200ms so fast steps never flash it. */
+// Frames redraw at most this often, which also caps how fast streamed output changes on screen.
+const FRAME_MS = 100;
+// Enough of the output's tail to hold its last line.
+const TAIL_CHARS = 2_000;
+
+/**
+ * Braille spinner on its own line. Waits 200ms so fast steps never flash it.
+ * While a command runs, the last line of its output shows beside the label.
+ */
 export class Spinner {
   private timer: ReturnType<typeof setInterval> | undefined;
   private delay: ReturnType<typeof setTimeout> | undefined;
   private shown = false;
+  private running = false;
+  private tail = "";
 
   start(label: string): void {
     this.stop();
     if (!tty) return;
+    this.running = true;
     const frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
     let i = 0;
     this.delay = setTimeout(() => {
       this.shown = true;
-      this.timer = setInterval(() => out(`\r  ${c.magenta(frames[i++ % frames.length])} ${c.dim(label)}`), 80);
+      this.timer = setInterval(() => out(spinnerLine(frames[i++ % frames.length], label, this.tail)), FRAME_MS);
     }, 200);
+  }
+
+  /** Output from the running command. Only kept; the next frame draws its last line. */
+  output(chunk: string): void {
+    if (this.running) this.tail = (this.tail + chunk).slice(-TAIL_CHARS);
   }
 
   stop(): void {
@@ -63,7 +79,33 @@ export class Spinner {
     clearInterval(this.timer);
     if (this.shown) out("\r\x1b[2K");
     this.shown = false;
+    this.running = false;
+    this.tail = "";
   }
+}
+
+/** One spinner frame, cut to the terminal width: a wrapped line would break the \r redraw. */
+function spinnerLine(frame: string, label: string, tail: string): string {
+  const head = `\r\x1b[2K  ${c.magenta(frame)} ${c.dim(label)}`;
+  const room = (process.stdout.columns || 80) - label.length - 7;
+  const line = lastLine(tail);
+  if (!line || room < 10) return head;
+  return `${head}${c.dim(`  ${line.length > room ? `${line.slice(0, room - 1)}…` : line}`)}`;
+}
+
+/**
+ * The last non-blank line of command output, made safe to draw: color and
+ * cursor escapes are dropped, a progress bar's \r rewrites count as new lines,
+ * and any other control character is shown, not sent.
+ */
+export function lastLine(text: string): string {
+  const plain = text.replace(/\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+  const lines = plain.split(/[\r\n]/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].replace(/\t/g, " ").trim();
+    if (line) return printable(line);
+  }
+  return "";
 }
 
 /**

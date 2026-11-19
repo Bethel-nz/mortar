@@ -8,6 +8,8 @@
 import { type Command, Sandbox } from "@vercel/sandbox";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { MongoFs } from "@vyr-e/mongo-vfs";
 
@@ -29,9 +31,9 @@ const LOCKFILES = new Set([
   "go.sum", "flake.lock", "mix.lock",
 ]);
 const MAX_OUTPUT_CHARS = 20_000;
-// Reads to Mongo and the VM API are round-trips; a formatter or codemod can
-// touch dozens of files per run, so they go over the wire concurrently.
-const READ_CONCURRENCY = 8;
+// Reads and writes to Mongo and the VM API are round-trips; a formatter or
+// codemod can touch dozens of files per run, so they go over the wire concurrently.
+const IO_CONCURRENCY = 8;
 // A server that crashes on startup should come back with its error, not a
 // dead URL, so serve watches it this long before reporting it as up.
 const SERVE_GRACE_MS = 5_000;
@@ -48,6 +50,9 @@ const LIST_SCRIPT = [
   `find . \\( ${SKIP_DIRS.map((d) => `-name '${d}'`).join(" -o ")} \\) -prune`,
   `-o -type f -size -${MAX_LOCKFILE_BYTES}c -print0 | xargs -0 -r sha1sum`,
 ].join(" ");
+
+/** Receives command output as it arrives, before the command finishes. */
+export type OnOutput = (chunk: string, stream: "stdout" | "stderr") => void;
 
 export interface SandboxRunnerOptions {
   fs: MongoFs;
@@ -98,8 +103,23 @@ export interface ServeResult {
 
 export class SandboxRunner {
   private sandbox: Promise<Sandbox> | undefined;
-  /** sha1 per VFS path, keyed by the revision it was computed at. */
-  private shas = new Map<string, { rev: number; sha: string }>();
+  /**
+   * sha1 per VFS path, keyed by the version it was computed at. A version is
+   * rev, size and mtime: a file deleted and recreated starts again at rev 1,
+   * so rev alone could match a different body.
+   */
+  private shas = new Map<string, { version: string; sha: string }>();
+  /**
+   * VFS path → sha1 of every syncable file in the VM, from the last run's
+   * closing listing, so the next run can skip listing the VM before it pushes.
+   * Set only when nothing else touched the VM during that run; cleared when a
+   * run starts, fails, or a VM is created or resumed, and never kept while a
+   * server serve started may be writing to the workspace.
+   */
+  private vmFiles: Map<string, string> | undefined;
+  /** run and serve calls in flight, and how many have started, so a run can tell it had the VM to itself. */
+  private inFlight = 0;
+  private started = 0;
   /** Long-running servers started by serve, one per port. */
   private servers = new Map<number, Command>();
   /**
@@ -111,28 +131,44 @@ export class SandboxRunner {
 
   constructor(private readonly opts: SandboxRunnerOptions) {}
 
-  async run(command: string, options: { cwd?: string; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<RunResult> {
+  async run(
+    command: string,
+    options: { cwd?: string; timeoutMs?: number; signal?: AbortSignal; onOutput?: OnOutput } = {},
+  ): Promise<RunResult> {
     const sandbox = await this.connect();
-    const before = await this.list(sandbox);
-    const { expected, oversized } = await this.push(sandbox, before);
+    const known = this.takeVmFiles();
+    const alone = this.inFlight++ === 0;
+    const ticket = ++this.started;
+    try {
+      const before = known ?? (await this.list(sandbox));
+      const { expected, oversized } = await this.push(sandbox, before);
 
-    const result = await sandbox.runCommand({
-      cmd: "bash",
-      args: ["-lc", command],
-      cwd: vmCwd(options.cwd),
-      timeoutMs: options.timeoutMs ?? 5 * 60_000,
-      signal: options.signal,
-    });
-    const [stdout, stderr] = await Promise.all([result.stdout(), result.stderr()]);
+      const stdout = capture("stdout", options.onOutput);
+      const stderr = capture("stderr", options.onOutput);
+      const result = await sandbox.runCommand({
+        cmd: "bash",
+        args: ["-lc", command],
+        cwd: vmCwd(options.cwd),
+        timeoutMs: options.timeoutMs ?? 5 * 60_000,
+        signal: options.signal,
+        stdout: stdout.stream,
+        stderr: stderr.stream,
+      });
 
-    const pulled = await this.pull(sandbox, expected);
-    return {
-      exitCode: result.exitCode,
-      stdout: clip(stdout),
-      stderr: clip(stderr),
-      ...pulled,
-      oversized: [...new Set([...oversized, ...pulled.oversized])],
-    };
+      const { after, ...pulled } = await this.pull(sandbox, expected);
+      // Another run or serve overlapping this one may have changed the VM after
+      // the closing listing, so only a run that had the VM to itself keeps it.
+      if (alone && ticket === this.started && !this.servers.size) this.vmFiles = after;
+      return {
+        exitCode: result.exitCode,
+        stdout: clip(stdout.text()),
+        stderr: clip(stderr.text()),
+        ...pulled,
+        oversized: [...new Set([...oversized, ...pulled.oversized])],
+      };
+    } finally {
+      this.inFlight--;
+    }
   }
 
   /**
@@ -142,9 +178,28 @@ export class SandboxRunner {
    * stopped first, so calling serve again restarts it. Later runs push
    * workspace edits into the VM, so a server with hot reload picks them up.
    */
-  async serve(command: string, options: { port: number; cwd?: string; signal?: AbortSignal }): Promise<ServeResult> {
+  async serve(
+    command: string,
+    options: { port: number; cwd?: string; signal?: AbortSignal; onOutput?: OnOutput },
+  ): Promise<ServeResult> {
     const sandbox = await this.connect();
-    const { oversized } = await this.push(sandbox, await this.list(sandbox));
+    const known = this.takeVmFiles();
+    this.inFlight++;
+    this.started++;
+    try {
+      return await this.startServer(sandbox, command, options, known);
+    } finally {
+      this.inFlight--;
+    }
+  }
+
+  private async startServer(
+    sandbox: Sandbox,
+    command: string,
+    options: { port: number; cwd?: string; signal?: AbortSignal; onOutput?: OnOutput },
+    known: Map<string, string> | undefined,
+  ): Promise<ServeResult> {
+    const { oversized } = await this.push(sandbox, known ?? (await this.list(sandbox)));
 
     // A failed kill throws and leaves the old server tracked, so stop_server can still reach it.
     const previous = this.servers.get(options.port);
@@ -175,10 +230,15 @@ export class SandboxRunner {
       await this.route(sandbox, options.port, false).catch(() => {});
     });
 
+    // Output streams only during the grace period. Piping it through
+    // runCommand's stdout option would keep forwarding for as long as the
+    // server lives, long after this call has returned.
+    const watching = new AbortController();
+    if (options.onOutput) void forwardLogs(server, options.onOutput, watching.signal);
     const exited = await Promise.race([
       server.wait().catch(() => undefined),
       sleep(SERVE_GRACE_MS, undefined, { signal: options.signal }).catch(() => undefined),
-    ]);
+    ]).finally(() => watching.abort());
     if (options.signal?.aborted) {
       // Ctrl-C during startup cancels the serve, so the server must not stay up and public.
       this.servers.delete(options.port);
@@ -233,12 +293,16 @@ export class SandboxRunner {
     if (!this.sandbox) return;
     const sandbox = await this.sandbox.catch(() => undefined);
     this.sandbox = undefined;
+    this.vmFiles = undefined;
     this.servers.clear();
     await sandbox?.stop().catch(() => {});
   }
 
   private connect(): Promise<Sandbox> {
-    this.sandbox ??= Sandbox.getOrCreate({
+    if (this.sandbox) return this.sandbox;
+    // A created or resumed VM holds whatever its last session left: list it.
+    this.vmFiles = undefined;
+    this.sandbox = Sandbox.getOrCreate({
       name: this.opts.name,
       timeout: 30 * 60_000,
       ...credentials(),
@@ -256,6 +320,18 @@ export class SandboxRunner {
   }
 
   /**
+   * The VM's files as the last run left them, or undefined when they must be
+   * listed. Taking them clears them, so a run that fails partway leaves the
+   * next one to list the VM again.
+   */
+  private takeVmFiles(): Map<string, string> | undefined {
+    const known = this.vmFiles;
+    this.vmFiles = undefined;
+    // A server serve started may write to the workspace between runs.
+    return this.servers.size ? undefined : known;
+  }
+
+  /**
    * VFS path → sha1 for every syncable file in the VM. Unpushable paths
    * (secrets) the VM made itself are left out, so they are never synced or deleted.
    */
@@ -270,31 +346,47 @@ export class SandboxRunner {
     return files;
   }
 
-  /** Make the VM match the VFS. Returns the hash every synced path should now have. */
+  /**
+   * Make the VM match the VFS. Returns the hash every synced path should now
+   * have. Stats come from MongoFs's in-memory tree, so an unchanged file costs
+   * no Mongo read: its sha is cached by version, and it is only sent when the
+   * VM's copy differs.
+   */
   private async push(sandbox: Sandbox, inSandbox: Map<string, string>): Promise<{ expected: Map<string, string>; oversized: string[] }> {
-    const expected = new Map<string, string>();
     const oversized: string[] = [];
-    const writes: { path: string; content: Uint8Array }[] = [];
-
-    const paths = this.opts.fs.getAllPaths().filter((path) => this.opts.canPush(path) && !skipped(path));
-    const synced = await mapLimit(paths, READ_CONCURRENCY, async (path) => {
+    const entries: { path: string; version: string; sha?: string }[] = [];
+    for (const path of this.opts.fs.getAllPaths()) {
+      if (!this.opts.canPush(path) || skipped(path)) continue;
       const stat = await this.opts.fs.lstat(path);
-      if (!stat.isFile) return undefined;
-      if (stat.size >= syncLimitFor(path)) return { kind: "over" as const, path };
-      const { sha, content } = await this.hash(path);
-      return { kind: "sync" as const, path, sha, content, changed: inSandbox.get(path) !== sha };
-    });
-    for (const entry of synced) {
-      if (!entry) continue;
-      if (entry.kind === "over") {
-        oversized.push(entry.path);
+      if (!stat.isFile) continue;
+      if (stat.size >= syncLimitFor(path)) {
+        oversized.push(path);
         continue;
       }
-      expected.set(entry.path, entry.sha);
-      if (entry.changed) {
-        writes.push({ path: ROOT + entry.path, content: entry.content ?? (await this.opts.fs.readFileBuffer(entry.path)) });
-      }
+      const version = await this.version(path, stat);
+      const cached = this.shas.get(path);
+      entries.push({ path, version, sha: cached?.version === version ? cached.sha : undefined });
     }
+
+    // Only files changed since their sha was last taken are read and hashed.
+    const contents = new Map<string, Uint8Array>();
+    await mapLimit(entries.filter((entry) => entry.sha === undefined), IO_CONCURRENCY, async (entry) => {
+      const content = await this.opts.fs.readFileBuffer(entry.path);
+      entry.sha = createHash("sha1").update(content).digest("hex");
+      this.shas.set(entry.path, { version: entry.version, sha: entry.sha });
+      contents.set(entry.path, content);
+    });
+
+    const expected = new Map<string, string>();
+    const changed: string[] = [];
+    for (const { path, sha } of entries) {
+      expected.set(path, sha!);
+      if (inSandbox.get(path) !== sha) changed.push(path);
+    }
+    const writes = await mapLimit(changed, IO_CONCURRENCY, async (path) => ({
+      path: ROOT + path,
+      content: contents.get(path) ?? (await this.opts.fs.readFileBuffer(path)),
+    }));
 
     const stale = [...inSandbox.keys()].filter((path) => !expected.has(path));
     if (writes.length) await sandbox.writeFiles(writes);
@@ -324,7 +416,7 @@ export class SandboxRunner {
     if (!discarded) {
       // One RPC per file, so a formatter's dozens of changes read concurrently;
       // a file removed or unreadable between listing and read is skipped.
-      const fetched = await mapLimit(changed, READ_CONCURRENCY, (path) =>
+      const fetched = await mapLimit(changed, IO_CONCURRENCY, (path) =>
         sandbox.readFileToBuffer({ path: ROOT + path }).then(
           (content) => ({ path, content }) as const,
           () => undefined,
@@ -345,31 +437,31 @@ export class SandboxRunner {
         reads.push({ path: item.path, content: item.content });
       }
     }
-    if (discarded) return { written: [], refused: [...refused, ...changed], deletedInSandbox, oversized, discarded };
+    if (discarded) return { written: [], refused: [...refused, ...changed], deletedInSandbox, oversized, discarded, after };
 
-    const written: string[] = [];
-    for (const { path, content } of reads) {
+    // Concurrent writes into a new directory would each try to create it, so
+    // parents are made one at a time first. A parent that cannot be made fails
+    // its files' writes below, which refuses them as before.
+    const parents = [...new Set(reads.map(({ path }) => posix.dirname(path)))].sort();
+    for (const dir of parents) await this.opts.fs.mkdir(dir, { recursive: true }).catch(() => {});
+    const landed = await mapLimit(reads, IO_CONCURRENCY, async ({ path, content }) => {
       try {
         await this.opts.fs.writeFile(path, content);
       } catch {
-        refused.push(path); // e.g. the VFS has a directory at that path
-        continue;
+        return false; // e.g. the VFS has a directory at that path
       }
-      this.shas.set(path, { rev: await this.opts.fs.revision(path), sha: after.get(path)! });
-      written.push(path);
-    }
-    return { written, refused, deletedInSandbox, oversized };
+      this.shas.set(path, { version: await this.version(path), sha: after.get(path)! });
+      return true;
+    });
+    const written: string[] = [];
+    reads.forEach(({ path }, i) => (landed[i] ? written : refused).push(path));
+    return { written, refused, deletedInSandbox, oversized, after };
   }
 
-  /** sha1 of a VFS file, cached by revision. Returns the bytes when it had to read them. */
-  private async hash(path: string): Promise<{ sha: string; content?: Uint8Array }> {
-    const rev = await this.opts.fs.revision(path);
-    const cached = this.shas.get(path);
-    if (cached?.rev === rev) return { sha: cached.sha };
-    const content = await this.opts.fs.readFileBuffer(path);
-    const sha = createHash("sha1").update(content).digest("hex");
-    this.shas.set(path, { rev, sha });
-    return { sha, content };
+  /** What a VFS file's cached sha is keyed by. Both calls read MongoFs's in-memory tree. */
+  private async version(path: string, stat?: { size: number; mtime: Date }): Promise<string> {
+    const { size, mtime } = stat ?? (await this.opts.fs.lstat(path));
+    return `${await this.opts.fs.revision(path)}:${size}:${mtime.getTime()}`;
   }
 }
 
@@ -411,6 +503,43 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
     }),
   );
   return results;
+}
+
+/**
+ * A Writable for runCommand that keeps everything written to it, for the
+ * result, and forwards each piece as it arrives. Bytes are decoded as a
+ * stream, so a character split across two chunks still comes out whole.
+ */
+function capture(name: "stdout" | "stderr", onOutput?: OnOutput): { stream: Writable; text: () => string } {
+  const decoder = new StringDecoder("utf8");
+  let text = "";
+  const stream = new Writable({
+    decodeStrings: false,
+    write(chunk: string | Buffer, _encoding, done) {
+      const piece = typeof chunk === "string" ? chunk : decoder.write(chunk);
+      text += piece;
+      if (piece && onOutput) {
+        try {
+          onOutput(piece, name);
+        } catch {
+          // A display callback that throws must not fail the command.
+        }
+      }
+      done();
+    },
+  });
+  return { stream, text: () => text + decoder.end() };
+}
+
+/** Forward a running command's output until the signal fires. */
+async function forwardLogs(command: Command, onOutput: OnOutput, signal: AbortSignal): Promise<void> {
+  try {
+    for await (const log of command.logs({ signal })) {
+      if (log.stream === "stdout" || log.stream === "stderr") onOutput(log.data, log.stream);
+    }
+  } catch {
+    // Aborted at the end of the grace period, or the stream failed: either way only the display misses out.
+  }
 }
 
 function clip(text: string): string {

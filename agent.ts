@@ -67,7 +67,11 @@ async function onApproval({ action, input }: { action: string; input: unknown })
       rl.question(ui.approvalQuestion(toolName(action), input as Record<string, unknown>)),
       aborted,
     ]);
-    return answer.trim().toLowerCase() === "y";
+    const approved = answer.trim().toLowerCase() === "y";
+    // The prompt stopped the spinner; an approved run or serve gets it back,
+    // with the command's output beside it, for as long as it takes.
+    if (approved) spinner.start(`running ${toolName(action)}`);
+    return approved;
   } finally {
     activeTurn?.signal.removeEventListener("abort", onAbort);
     asking = false;
@@ -84,7 +88,7 @@ const sandbox = new SandboxRunner({
   canPush: canRead,
   canPull: canWrite,
 });
-const tools = createTools({ fs, bash, sandbox, gate });
+const tools = createTools({ fs, bash, sandbox, gate, onOutput: (chunk) => spinner.output(chunk) });
 const tagSource = { fs, canRead, canWrite };
 
 const model = createOpenAI({ baseURL: "https://api.meta.ai/v1", apiKey }).responses(

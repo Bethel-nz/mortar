@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { approvalQuestion, printable } from "./ui.ts";
+import { approvalQuestion, lastLine, printable } from "./ui.ts";
 
 function captureStdout(run: () => string): string {
   const written: string[] = [];
@@ -29,4 +29,13 @@ test("approvalQuestion cannot be rewritten by escapes in the command", () => {
   expect(shown).not.toContain("\x1b");
   expect(shown).not.toContain("\r");
   expect(shown).toContain("rm -rf data\\x0d\\x1b[2Kls");
+});
+
+test("lastLine shows a command's latest line without its escapes", () => {
+  expect(lastLine("added 12 packages\n\n")).toBe("added 12 packages");
+  // Progress bars redraw with \r; the newest redraw wins.
+  expect(lastLine("fetch 10%\rfetch 55%\rfetch 90%")).toBe("fetch 90%");
+  expect(lastLine("\x1b[32m✓ ok\x1b[39m\n\x1b]0;title\x07")).toBe("✓ ok");
+  expect(lastLine("rm -rf x\x1b[8m")).toBe("rm -rf x");
+  expect(lastLine("bell\x07 here")).toBe("bell\\x07 here");
 });

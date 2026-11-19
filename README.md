@@ -22,6 +22,13 @@ enough. Code execution happens in the Vercel Sandbox microVM, not on the host. M
 workspace's text files, not build outputs or binaries. Measured host memory and disk numbers are
 not recorded yet.
 
+Each run lists the VM once, at the end, instead of twice. The runner keeps that closing listing
+and uses it as the starting state for the next run. The full listing comes back for a new runner,
+a created or resumed VM, a run after an error, and any run while a `serve` server is up. Only VFS
+files whose version (rev, size, mtime) changed since the last sync are re-read from MongoDB and
+sent. Unchanged files cost an in-memory stat. Write-back to MongoDB runs 8 files at a time instead
+of one by one. While a command runs, its last output line shows next to the spinner.
+
 ```sh
 bun install
 cp .env.example .env    # set META_API_KEY

@@ -4,16 +4,18 @@ import { LatchDeniedError, type LatchGate } from "@vyr-e/latch";
 import { z } from "zod";
 import type { MongoFs } from "@vyr-e/mongo-vfs";
 import { commandTouchesProtectedPath } from "./permissions.ts";
-import { ROOT as VM_ROOT, type SandboxRunner } from "./sandbox.ts";
+import { type OnOutput, ROOT as VM_ROOT, type SandboxRunner } from "./sandbox.ts";
 
 interface ToolDeps {
   fs: MongoFs;
   bash: Bash;
   sandbox: SandboxRunner;
   gate: LatchGate;
+  /** Output from run, and from serve during startup, as it arrives. For display only; the model gets the result. */
+  onOutput?: OnOutput;
 }
 
-export function createTools({ fs, bash, sandbox, gate }: ToolDeps) {
+export function createTools({ fs, bash, sandbox, gate, onOutput }: ToolDeps) {
   const ls = gate.wrap(
     "fs.read",
     tool({
@@ -156,7 +158,7 @@ export function createTools({ fs, bash, sandbox, gate }: ToolDeps) {
       }),
       async execute({ command, cwd, timeout_seconds }, { abortSignal }) {
         assertUnprotected("sandbox.exec", command);
-        return sandbox.run(command, { cwd, timeoutMs: timeout_seconds && timeout_seconds * 1000, signal: abortSignal });
+        return sandbox.run(command, { cwd, timeoutMs: timeout_seconds && timeout_seconds * 1000, signal: abortSignal, onOutput });
       },
     }),
   );
@@ -181,7 +183,7 @@ export function createTools({ fs, bash, sandbox, gate }: ToolDeps) {
       }),
       async execute({ command, port, cwd }, { abortSignal }) {
         assertUnprotected("sandbox.serve", command);
-        return sandbox.serve(command, { port, cwd, signal: abortSignal });
+        return sandbox.serve(command, { port, cwd, signal: abortSignal, onOutput });
       },
     }),
   );

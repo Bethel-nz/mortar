@@ -5,11 +5,12 @@
  *
  *   bun test sandbox.test.ts      (needs mongod on 127.0.0.1:27017)
  */
-import { afterAll, expect, mock, test } from "bun:test";
+import { afterAll, expect, mock, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { Writable } from "node:stream";
 import { createGate, loadPolicy } from "@vyr-e/latch";
 import { MongoFs } from "@vyr-e/mongo-vfs";
 
@@ -19,22 +20,43 @@ const local = (path: string) => path.replace(/^\/vercel\/workspace/, dir);
 const realDir = await realpath(dir);
 const vmPaths = (text: string) => text.replaceAll(realDir, "/vercel/workspace");
 
+// Every command the fake VM ran, and every writeFiles batch, so tests can see what a run cost.
+const vmCalls: string[] = [];
+const isListing = (call: string) => call.includes("sha1sum");
+
+/** Read a pipe to the end, passing each decoded chunk on as it arrives, like the SDK's log stream. */
+async function pump(from: ReadableStream<Uint8Array>, to?: Writable): Promise<string> {
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const bytes of from) {
+    const piece = vmPaths(decoder.decode(bytes, { stream: true }));
+    text += piece;
+    to?.write(piece);
+  }
+  return text;
+}
+
 const fake = {
-  async runCommand(cmdOrParams: string | { cmd: string; args?: string[]; cwd?: string }, positional?: string[]) {
+  async runCommand(
+    cmdOrParams: string | { cmd: string; args?: string[]; cwd?: string; stdout?: Writable; stderr?: Writable },
+    positional?: string[],
+  ) {
     const params = typeof cmdOrParams === "string" ? { cmd: cmdOrParams, args: positional } : cmdOrParams;
+    vmCalls.push([params.cmd, ...(params.args ?? [])].join(" "));
     const proc = Bun.spawn([params.cmd, ...(params.args ?? []).map(local)], {
       cwd: local(params.cwd ?? "/vercel/workspace"),
       stdout: "pipe",
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+      pump(proc.stdout, "stdout" in params ? params.stdout : undefined),
+      pump(proc.stderr, "stderr" in params ? params.stderr : undefined),
       proc.exited,
     ]);
-    return { exitCode, stdout: async () => vmPaths(stdout), stderr: async () => vmPaths(stderr) };
+    return { exitCode, stdout: async () => stdout, stderr: async () => stderr };
   },
   async writeFiles(files: { path: string; content: Uint8Array }[]) {
+    vmCalls.push(`writeFiles ${files.map((file) => file.path).join(" ")}`);
     for (const file of files) {
       await mkdir(dirname(local(file.path)), { recursive: true });
       await writeFile(local(file.path), file.content);
@@ -141,8 +163,11 @@ test("reports deletions without propagating them, then restores the file", async
 });
 
 test("removes VM files the workspace does not have", async () => {
+  // A runner only trusts its own record of the VM within one session; a new
+  // one (a restart, a resumed VM) lists the VM and finds the stray file.
   await writeFile(join(dir, "stray.txt"), "stray\n");
-  const result = await runner.run("test -e stray.txt && echo present || echo gone");
+  const fresh = new SandboxRunner({ fs, name: "test", canPush: () => true, canPull: () => true });
+  const result = await fresh.run("test -e stray.txt && echo present || echo gone");
   expect(result.stdout).toBe("gone\n");
 });
 
@@ -150,6 +175,101 @@ test("pulls binary output byte for byte", async () => {
   const result = await runner.run("printf '\\x00\\xff\\x10' > blob.bin");
   expect(result.written).toEqual(["/blob.bin"]);
   expect([...(await fs.readFileBuffer("/blob.bin"))]).toEqual([0, 255, 16]);
+});
+
+test("streams output to onOutput before the command finishes", async () => {
+  const chunks: string[] = [];
+  let finished = false;
+  let sawFirst!: () => void;
+  const first = new Promise<void>((resolve) => (sawFirst = resolve));
+  const running = runner.run("echo first; sleep 1; echo second >&2", {
+    onOutput: (chunk, stream) => {
+      chunks.push(`${stream}:${chunk}`);
+      if (chunk.includes("first")) sawFirst();
+    },
+  });
+  void running.finally(() => (finished = true));
+
+  await first;
+  expect(finished).toBe(false);
+  const result = await running;
+  expect(chunks).toEqual(["stdout:first\n", "stderr:second\n"]);
+  // The result is what it was before streaming: the whole output.
+  expect(result.stdout).toBe("first\n");
+  expect(result.stderr).toBe("second\n");
+});
+
+test("a run with no workspace changes reads nothing from Mongo and skips the opening listing", async () => {
+  for (const i of [1, 2, 3, 4, 5]) await fs.writeFile(`/many/${i}.txt`, `${i}\n`);
+  await runner.run("true"); // syncs them, and leaves the runner a record of the VM
+
+  const reads = spyOn(fs, "readFileBuffer");
+  const fetches = fs.contentFetches;
+  vmCalls.length = 0;
+  const result = await runner.run("cat many/3.txt");
+  expect(reads).not.toHaveBeenCalled();
+  reads.mockRestore();
+  expect(fs.contentFetches).toBe(fetches);
+  // The command, then the closing listing; no opening listing and nothing sent.
+  expect(vmCalls.map((call) => (isListing(call) ? "list" : call))).toEqual(["bash -lc cat many/3.txt", "list"]);
+  expect(result.stdout).toBe("3\n");
+  expect(result.written).toEqual([]);
+});
+
+test("a VFS edit between runs reaches the VM, and only that file is sent", async () => {
+  await fs.searchReplace("/many/2.txt", "2", "two");
+  vmCalls.length = 0;
+  const result = await runner.run("cat many/2.txt");
+  expect(result.stdout).toBe("two\n");
+  expect(vmCalls.filter((call) => call.startsWith("writeFiles"))).toEqual(["writeFiles /vercel/workspace/many/2.txt"]);
+});
+
+test("an edit by another MongoFs instance reaches the VM", async () => {
+  // Another agent on the same workspace: its write arrives over the change stream.
+  const other = await MongoFs.open("mongodb://127.0.0.1:27017", { db: "vfs", workspace: "mortar-sandbox-test" });
+  const rev = await fs.revision("/many/4.txt");
+  await other.writeFile("/many/4.txt", "four\n");
+  await other.close();
+  for (let i = 0; i < 100 && (await fs.revision("/many/4.txt")) === rev; i++) await Bun.sleep(20);
+
+  const result = await runner.run("cat many/4.txt");
+  expect(result.stdout).toBe("four\n");
+});
+
+test("a file deleted and recreated at the same rev and size still reaches the VM", async () => {
+  // Revs restart at 1 after a delete, so a sha cached by rev alone would match the old body.
+  await fs.writeFile("/again.txt", "aaaa");
+  expect((await runner.run("cat again.txt")).stdout).toBe("aaaa");
+  await fs.rm("/again.txt");
+  await fs.writeFile("/again.txt", "bbbb");
+  expect((await runner.run("cat again.txt")).stdout).toBe("bbbb");
+});
+
+test("a VFS delete between runs removes the file from the VM", async () => {
+  await fs.rm("/many/5.txt");
+  const result = await runner.run("test -e many/5.txt && echo present || echo gone");
+  expect(result.stdout).toBe("gone\n");
+  expect(result.deletedInSandbox).toEqual([]);
+});
+
+test("writes many files into a new directory concurrently", async () => {
+  const result = await runner.run("mkdir -p deep/er && for i in 1 2 3 4 5 6 7 8 9 10; do echo $i > deep/er/$i.txt; done");
+  expect(result.refused).toEqual([]);
+  expect(result.written.sort()).toEqual([1, 10, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => `/deep/er/${i}.txt`));
+  expect(await fs.readFile("/deep/er/7.txt")).toBe("7\n");
+});
+
+test("a failed run leaves the next one to list the VM", async () => {
+  await runner.run("true");
+  const listing = spyOn(fake, "runCommand").mockImplementationOnce(async () => {
+    throw new Error("VM unreachable");
+  });
+  await expect(runner.run("true")).rejects.toThrow("VM unreachable");
+  listing.mockRestore();
+
+  vmCalls.length = 0;
+  await runner.run("true");
+  expect(vmCalls.filter(isListing).length).toBe(2);
 });
 
 // A tight budget so a few files stand in for a build's output.
@@ -163,7 +283,13 @@ const budgeted = new SandboxRunner({
 });
 
 test("drops the whole write-back when a run changes too many files", async () => {
+  const writes = spyOn(fs, "writeFile");
+  const mkdirs = spyOn(fs, "mkdir");
   const result = await budgeted.run("mkdir -p gen && for i in 1 2 3 4; do echo $i > gen/$i.txt; done");
+  expect(writes).not.toHaveBeenCalled();
+  expect(mkdirs).not.toHaveBeenCalled();
+  writes.mockRestore();
+  mkdirs.mockRestore();
   expect(result.written).toEqual([]);
   expect(result.refused.sort()).toEqual(["/gen/1.txt", "/gen/2.txt", "/gen/3.txt", "/gen/4.txt"]);
   expect(result.discarded).toContain("4 files");
