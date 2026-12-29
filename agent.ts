@@ -12,7 +12,7 @@ import { expandTags, suggestTags, tagsToPaths } from "./tags.ts";
 import { createTools } from "./tools.ts";
 import * as ui from "./ui.ts";
 
-const DEFAULT_MODEL = "muse-spark-1.3-contributor";
+const DEFAULT_MODEL = "muse-ember-1.1";
 // Several agents can share one workspace: run each with the same
 // MORTAR_WORKSPACE and its own MORTAR_AGENT. MongoFs change streams keep every
 // agent's view of the files current; each agent gets its own VM, so their
@@ -171,7 +171,8 @@ async function agentTurn(input: string): Promise<void> {
       tools,
       stopWhen: stepCountIs(MAX_STEPS),
       abortSignal: controller.signal,
-      providerOptions: { openai: { forceReasoning: true, reasoningEffort: "medium", systemMessageMode: "system" } },
+      // store: false sends earlier messages in full; Meta rejects the item_reference shortcuts used otherwise.
+      providerOptions: { openai: { store: false, forceReasoning: true, reasoningEffort: "medium", systemMessageMode: "system" } },
       onError: () => {},
     });
 
