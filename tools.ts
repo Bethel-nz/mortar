@@ -158,7 +158,10 @@ export function createTools({ fs, bash, sandbox, gate, onOutput }: ToolDeps) {
       }),
       async execute({ command, cwd, timeout_seconds }, { abortSignal }) {
         assertUnprotected("sandbox.exec", command);
-        return sandbox.run(command, { cwd, timeoutMs: timeout_seconds && timeout_seconds * 1000, signal: abortSignal, onOutput });
+        // Starts after approval, so it covers waking the VM, syncing files and the command itself.
+        const started = performance.now();
+        const result = await sandbox.run(command, { cwd, timeoutMs: timeout_seconds && timeout_seconds * 1000, signal: abortSignal, onOutput });
+        return { ...result, durationMs: Math.round(performance.now() - started) };
       },
     }),
   );

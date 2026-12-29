@@ -247,6 +247,13 @@ export function failure(text: string): void {
   out(`${c.red("✗")} ${text}\n`);
 }
 
+/** 840 → "0.8s", 75000 → "1m 15s". */
+function duration(ms: number): string {
+  if (ms < 59_950) return `${(ms / 1000).toFixed(1)}s`;
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
 /** Result metadata plus up to four preview lines (stdout tail, or stderr on failure). */
 function summarize(tool: string, output: unknown): { meta: string; preview: string[]; ok: boolean } {
   if (typeof output === "string") {
@@ -261,7 +268,8 @@ function summarize(tool: string, output: unknown): { meta: string; preview: stri
     const ok = o.exitCode === 0;
     const stream = String((ok ? o.stdout : o.stderr || o.stdout) ?? "").trimEnd();
     const written = Array.isArray(o.written) && o.written.length ? ` · wrote ${o.written.join(" ")}` : "";
-    return { meta: `exit ${o.exitCode}${written}`, preview: tail(stream, 4), ok };
+    const took = typeof o.durationMs === "number" ? ` · ${duration(o.durationMs)}` : "";
+    return { meta: `exit ${o.exitCode}${took}${written}`, preview: tail(stream, 4), ok };
   }
   if (typeof o.bytes === "number") return { meta: `${o.bytes} bytes`, preview: [], ok: true };
   if (typeof o.rev === "number") return { meta: `rev ${o.rev}`, preview: [], ok: true };

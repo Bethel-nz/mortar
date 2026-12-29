@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { approvalQuestion, lastLine, printable } from "./ui.ts";
+import { approvalQuestion, lastLine, printable, toolResult } from "./ui.ts";
 
 function captureStdout(run: () => string): string {
   const written: string[] = [];
@@ -38,4 +38,14 @@ test("lastLine shows a command's latest line without its escapes", () => {
   expect(lastLine("\x1b[32m✓ ok\x1b[39m\n\x1b]0;title\x07")).toBe("✓ ok");
   expect(lastLine("rm -rf x\x1b[8m")).toBe("rm -rf x");
   expect(lastLine("bell\x07 here")).toBe("bell\\x07 here");
+});
+
+test("toolResult shows how long a run took", () => {
+  const shown = (durationMs?: number) =>
+    captureStdout(() => (toolResult("run", { command: "ls" }, { exitCode: 0, stdout: "", stderr: "", durationMs }), ""));
+  expect(shown(840)).toContain("exit 0 · 0.8s");
+  expect(shown(59_990)).toContain("exit 0 · 1m 0s");
+  expect(shown(75_000)).toContain("exit 0 · 1m 15s");
+  // bash results carry no time.
+  expect(shown()).toMatch(/exit 0(?! ·)/);
 });

@@ -20,8 +20,8 @@ MongoDB Atlas cluster works).
 
 The host process only runs the model loop, the terminal UI, and the file layer, so a small VPS is
 enough. Code execution happens in the Vercel Sandbox microVM, not on the host. MongoDB stores the
-workspace's text files, not build outputs or binaries. Measured host memory and disk numbers are
-not recorded yet.
+workspace's text files, not build outputs or binaries. Running on an EC2 instance, the agent used about
+125 MB of memory after building and serving a React app.
 
 Each run lists the VM once, at the end, instead of twice. The runner keeps that closing listing
 and uses it as the starting state for the next run. The full listing comes back for a new runner,
