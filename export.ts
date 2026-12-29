@@ -9,7 +9,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { createGate, loadPolicy } from "@vyr-e/latch";
-import { MongoFs } from "@vyr-e/mongo-vfs";
+import { MongoFs, normalizePath } from "@vyr-e/mongo-vfs";
 import { MONGO_URI } from "./mongo.ts";
 
 const target = process.argv[2];
@@ -24,6 +24,11 @@ const fs = await MongoFs.open(MONGO_URI, { db: "vfs", workspace: "mortar" });
 
 let count = 0;
 for (const path of fs.getAllPaths().sort()) {
+  // MongoFs lists stored paths as they are, so a tampered "/../x" would land outside the target.
+  if (path !== normalizePath(path)) {
+    console.error(`skipped unsafe path: ${JSON.stringify(path)}`);
+    continue;
+  }
   if (gate.check("fs.read", { path }).effect !== "allow") continue;
   if (!(await fs.lstat(path)).isFile) continue;
   const out = join(resolve(target), path);
