@@ -5,6 +5,7 @@ import { Bash } from "just-bash";
 import { createInterface } from "node:readline/promises";
 import { MongoFs, mongoBashDefense } from "@vyr-e/mongo-vfs";
 import { attachMentionMenu } from "./mention-menu.ts";
+import { MONGO_URI } from "./mongo.ts";
 import { commandTouchesProtectedPath, createPermissions, fsDeny, permissionsPrompt, toolName } from "./permissions.ts";
 import { SandboxRunner } from "./sandbox.ts";
 import { expandTags, suggestTags, tagsToPaths } from "./tags.ts";
@@ -12,7 +13,6 @@ import { createTools } from "./tools.ts";
 import * as ui from "./ui.ts";
 
 const DEFAULT_MODEL = "muse-spark-1.3-contributor";
-const MONGO_URI = "mongodb://127.0.0.1:27017";
 // Several agents can share one workspace: run each with the same
 // MORTAR_WORKSPACE and its own MORTAR_AGENT. MongoFs change streams keep every
 // agent's view of the files current; each agent gets its own VM, so their

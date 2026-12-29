@@ -10,6 +10,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { createGate, loadPolicy } from "@vyr-e/latch";
 import { MongoFs } from "@vyr-e/mongo-vfs";
+import { MONGO_URI } from "./mongo.ts";
 
 const target = process.argv[2];
 if (!target) {
@@ -19,7 +20,7 @@ if (!target) {
 
 const { policy } = loadPolicy(new URL("./latch.yaml", import.meta.url).pathname);
 const gate = createGate({ policy });
-const fs = await MongoFs.open("mongodb://127.0.0.1:27017", { db: "vfs", workspace: "mortar" });
+const fs = await MongoFs.open(MONGO_URI, { db: "vfs", workspace: "mortar" });
 
 let count = 0;
 for (const path of fs.getAllPaths().sort()) {

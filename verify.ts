@@ -8,9 +8,10 @@
  * Exit 1 when an explicitly asked-for path does not exist.
  */
 import { MongoFs } from "@vyr-e/mongo-vfs";
+import { MONGO_URI } from "./mongo.ts";
 
 const target = process.argv[2];
-const fs = await MongoFs.open("mongodb://127.0.0.1:27017", { db: "vfs", workspace: "mortar" });
+const fs = await MongoFs.open(MONGO_URI, { db: "vfs", workspace: "mortar" });
 
 if (!target) {
   const paths = fs.getAllPaths().sort();

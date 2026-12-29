@@ -13,7 +13,8 @@ code in, and is free to work inside them. One policy file sets the limits.
 
 ## Run
 
-Needs MongoDB on `127.0.0.1:27017`, or any MongoDB URI (a free MongoDB Atlas cluster works).
+Needs MongoDB. The default is `127.0.0.1:27017`; set `MONGODB_URI` in `.env` to use another one (a free
+MongoDB Atlas cluster works).
 
 ## Footprint
 
